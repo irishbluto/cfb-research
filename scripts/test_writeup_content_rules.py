@@ -138,6 +138,20 @@ check("postgame may NOT claim N+1",
 check("QB 'second career start' in another sentence is ignored",
       R._ww_games_in_charge_count("Avalos was steady. Adam Schobel made his second career start.",
                                   CTX_TCU, 'postgame'), [])
+check("cardinal 'two games since taking over' rejected",
+      len(R._ww_games_in_charge_count("Avalos is 0-2 in two games since taking over.", CTX_TCU, 'postgame')), 1)
+check("cardinal 'his two games in charge' rejected",
+      len(R._ww_games_in_charge_count("Avalos's offense stalled in his two games in charge.", CTX_TCU, 'preview')), 1)
+check("cardinal 'his 2 games' rejected",
+      len(R._ww_games_in_charge_count("Across his 2 games, Avalos leaned on the run.", CTX_TCU, 'postgame')), 1)
+check("correct cardinal 'one game as interim' is fine",
+      R._ww_games_in_charge_count("Avalos is 0-1 in one game as interim.", CTX_TCU, 'postgame'), [])
+check("'two games left' is not a tenure count",
+      R._ww_games_in_charge_count("Avalos has two games left to make his case.", CTX_TCU, 'preview'), [])
+check("'won two games in October' is not a tenure count",
+      R._ww_games_in_charge_count("Before Avalos took over, TCU won two games in October.", CTX_TCU, 'postgame'), [])
+check("'his two games remaining' is not a tenure count",
+      R._ww_games_in_charge_count("Avalos gets his two games remaining to audition.", CTX_TCU, 'preview'), [])
 check("no mid-season change -> no check",
       R._ww_games_in_charge_count(tcu, CTX_USC, 'postgame'), [])
 

@@ -1871,6 +1871,23 @@ _WW_ORDINAL_GAME_RE = re.compile(
     r"\b(" + "|".join(sorted(_WW_ORDINALS, key=len, reverse=True)) + r")\b"
     r"(?:\s+[\w'\u2019-]+){0,2}?\s+(?:game|outing|contest)s?\b", re.IGNORECASE)
 
+# Cardinal counts ("two games since taking over", "his three games in charge").
+# Only fires with an in-charge anchor right next to the number, so "two games
+# left" or "won two games in October" in a sentence naming the coach are not
+# read as a tenure count. A cardinal is a count of games ALREADY coached, so it
+# must equal games_in_charge on every run type.
+_WW_CARDINALS = {
+    'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6,
+    'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+    **{str(i): i for i in range(0, 13)},
+}
+_WW_CARD = "|".join(sorted(_WW_CARDINALS, key=len, reverse=True))
+_WW_CARDINAL_GAME_RE = re.compile(
+    r"\b(?:(" + _WW_CARD + r")\s+(?:[\w-]+\s+)?games?\s+"
+    r"(?:since|in\s+charge|as\s+(?:the\s+)?interim|at\s+the\s+helm|on\s+the\s+job|under\s+(?:him|his)|after\s+tak)"
+    r"|(?:his|their|her)\s+(?:first\s+)?(" + _WW_CARD + r")\s+(?:[\w-]+\s+)?games?\b(?!\s+(?:left|remaining|to\s+go)))",
+    re.IGNORECASE)
+
 def _ww_games_in_charge_count(text, context, run_type=None):
     """An ordinal game claim about a mid-season replacement that does not match
     the schedule-derived games_in_charge."""
@@ -1890,9 +1907,12 @@ def _ww_games_in_charge_count(text, context, run_type=None):
             for sent in _ww_split_sentences(para):
                 if not re.search(r'\b' + re.escape(surname) + r'\b', sent, re.IGNORECASE):
                     continue
-                for m in _WW_ORDINAL_GAME_RE.finditer(sent):
-                    k = _WW_ORDINALS[m.group(1).lower()]
-                    if k in allowed:
+                claims = [(_WW_ORDINALS[m.group(1).lower()], allowed, m)
+                          for m in _WW_ORDINAL_GAME_RE.finditer(sent)]
+                claims += [(_WW_CARDINALS[(m.group(1) or m.group(2)).lower()], {n}, m)
+                           for m in _WW_CARDINAL_GAME_RE.finditer(sent)]
+                for k, ok, m in claims:
+                    if k in ok:
                         continue
                     since = entry.get('in_charge_since') or '?'
                     played = entry.get('games_in_charge_list') or []
