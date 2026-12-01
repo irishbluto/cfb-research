@@ -851,7 +851,7 @@ def build_prompt(slug, context, channels, no_youtube=False, run_type=None):
 
   3. **Judge a future game by `difficulty`, never by whether the opponent is ranked.** Each upcoming opponent snapshot carries a `difficulty` word derived from the power-rating gap: clear favorite / slight favorite / toss-up / slight underdog / clear underdog. Use THAT. "Unranked" does not mean "weak" — most of FBS is unranked, including teams favoured over ranked opponents. Never call a game a get-right spot, a breather, a tune-up, a trap game or a letdown spot unless `difficulty` supports it. Stanford's writeup called a trip to an unranked Duke team a "get-right spot" while the site's own numbers make Stanford a clear underdog there. Do NOT publish `rating_edge` as a number and never call it a spread — it is not projectGameSpread and the two disagree in both directions.
 
-  4. **Never attribute a past season to a coach who was not there for it.** `staff_tenure` tells you, per role, who holds the job now, who held it last season, and `first_season_with_team`. If that flag is true, that person has NO history with this program — they did not coach its defense last fall, their unit did not regress, nothing "still" dogs them. USC's writeup referred to "the same fourth-quarter softness that dogged Gary Patterson's defense last fall" about a first-year defensive coordinator. Continuity claims about ANY named staff member must be grounded in `staff_tenure`, never assumed. When the flag is null, tenure is unknown — say nothing about their history either way.
+  4. **Never attribute a past season to a coach who was not there for it.** `staff_tenure` tells you, per role, who holds the job now, who held it last season, and `first_season_with_team`. If that flag is true, that person has NO history with this program — they did not coach its defense last fall, their unit did not regress, nothing "still" dogs them. USC's writeup referred to "the same fourth-quarter softness that dogged Gary Patterson's defense last fall" about a first-year defensive coordinator. Continuity claims about ANY named staff member must be grounded in `staff_tenure`, never assumed. When the flag is null, tenure is unknown — say nothing about their history either way. If an entry has `changed_mid_season`, that person took the job DURING this season on `in_charge_since`, replacing `replaced_mid_season`; games before that date were coached by the person he replaced, so never credit or blame him for them. When `interim` is true, call him the interim head coach (or interim coordinator), never a new hire, and do not speculate about who the permanent hire will be. How many games he has coached since the change is `games_in_charge` (with `record_in_charge`, `games_in_charge_list`, and `took_over_after` = the last game his predecessor coached) — counted from the schedule for you. Use those exact numbers; never count games from a date yourself. On a postgame run the game just played is game number `games_in_charge`. TCU's writeup called Texas Tech Andy Avalos's "second game since taking over" when it was his first.
 
   5. **Never claim a national lead, a record, or a "first since".** You are given team-level national ranks that were computed for you — those you may state exactly as supplied. You are given NO player leaderboard for anything, so you cannot know who leads FBS in rushing, who is the active career leader, who is the only player to do something, or when a thing last happened. Sacramento State's writeup called its lead back "the active FBS leader in career rushing yards"; he has 25 FBS rushing yards. A superlative is a claim about all 130-odd rosters in the country and you can see one. Banned shapes: "leads the nation/FBS", "the active FBS leader", "most/best/fewest ... in the country", "the only player to", "first since 2011", "school record", "all-time leading". If a SOURCE makes the claim, attribute it to that outlet in the sentence; otherwise say what the player did in the games you have data for.
 
@@ -1854,6 +1854,56 @@ def _ww_first_year_staff_history(text, context):
     return problems
 
 
+# --- RULE 4b: games counted since a mid-season change ----------------------
+# TCU 2026-11-26: "Interim head coach Andy Avalos's second game since taking
+# over after the previous staff was let go following the Nov. 21 Utah loss" --
+# TCU played ONE game after that firing. staff_tenure now carries
+# games_in_charge counted from the schedule; any ordinal game claim in a
+# sentence naming that coach must match it. Postgame: the game just played IS
+# game N. Preview/other runs may also look ahead to game N+1.
+_WW_ORDINALS = {
+    'first': 1, '1st': 1, 'second': 2, '2nd': 2, 'third': 3, '3rd': 3,
+    'fourth': 4, '4th': 4, 'fifth': 5, '5th': 5, 'sixth': 6, '6th': 6,
+    'seventh': 7, '7th': 7, 'eighth': 8, '8th': 8, 'ninth': 9, '9th': 9,
+    'tenth': 10, '10th': 10,
+}
+_WW_ORDINAL_GAME_RE = re.compile(
+    r"\b(" + "|".join(sorted(_WW_ORDINALS, key=len, reverse=True)) + r")\b"
+    r"(?:\s+[\w'\u2019-]+){0,2}?\s+(?:game|outing|contest)s?\b", re.IGNORECASE)
+
+def _ww_games_in_charge_count(text, context, run_type=None):
+    """An ordinal game claim about a mid-season replacement that does not match
+    the schedule-derived games_in_charge."""
+    problems = []
+    for entry in ((context or {}).get('staff_tenure') or []):
+        if not isinstance(entry, dict) or not entry.get('changed_mid_season'):
+            continue
+        n = entry.get('games_in_charge')
+        name = str(entry.get('name') or '').strip()
+        if not isinstance(n, int) or not name:
+            continue
+        surname = name.split()[-1]
+        if len(surname) < 3:
+            continue
+        allowed = {n} if run_type == 'postgame' else {n, n + 1}
+        for para in text.split('\n\n'):
+            for sent in _ww_split_sentences(para):
+                if not re.search(r'\b' + re.escape(surname) + r'\b', sent, re.IGNORECASE):
+                    continue
+                for m in _WW_ORDINAL_GAME_RE.finditer(sent):
+                    k = _WW_ORDINALS[m.group(1).lower()]
+                    if k in allowed:
+                        continue
+                    since = entry.get('in_charge_since') or '?'
+                    played = entry.get('games_in_charge_list') or []
+                    problems.append(
+                        f"{name} took over as {entry.get('role')} on {since} and has coached "
+                        f"{n} game{'s' if n != 1 else ''} since ({'; '.join(played) or 'none'}) "
+                        f"but the text says {m.group(0)!r}: \"{sent.strip()[:140]}\" — use "
+                        f"`games_in_charge`, never count from the date yourself")
+    return problems
+
+
 # --- RULE 7: a number attached to a player name -----------------------------
 # The Jacksonville State failure (2026-09-07): "Caden Creel threw four touchdown
 # passes on just five attempts" — Creel was 21/28, 327, 5 TD, and the 4 was his
@@ -2171,6 +2221,7 @@ def validate_weekly_writeup(data, run_type, context=None):
     hard.extend(_ww_superlative_claims(text))
     hard.extend(_ww_difficulty_language(text, context))
     hard.extend(_ww_first_year_staff_history(text, context))
+    hard.extend(_ww_games_in_charge_count(text, context, run_type))
     hard.extend(_ww_player_stat_claims(text, context))
 
     # --- fixable: word_count echo -----------------------------------------
@@ -2208,7 +2259,7 @@ def _corrective_suffix(problems, data):
         "The HARD CONTENT RULES apply in full: do not report the absence of a "
         "source, state no scoreline except the final one, judge future games by "
         "`difficulty` rather than by whether the opponent is ranked, never give "
-        "a first-season staff member a history with this program, claim no national "
+        "a first-season staff member a history with this program, count a mid-season replacement's games only from `games_in_charge`, claim no national "
         "lead or record you were not given, never present production earned at "
         "another level as FBS production, and attach NO number to a player's name "
         "unless that exact figure appears in the Player Production block — name the "

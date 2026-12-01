@@ -211,6 +211,70 @@ _o = B.build_current_season_player_stats(None, 'X', 2026)['current_season_player
 check("a blank player name is dropped", [r['player'] for r in _o['rushing']], ['Kept'])
 check("an unlisted category is ignored", 'kicking' in _o, False)
 
+print("\n=== mid-season coaching change (coaching_changes, 2026-10-25) ===")
+import datetime as _dt
+def _cc_rows(changes):
+    staff26 = {'headcoach':'Joe Klanderman','oc':'Jake Spavital','cooc':'','dc':'Joe Klanderman','codc':'','st':'',
+               'staff_rating':None,'hc_rating':None,'oc_rating':None,'dc_rating':None,
+               'yearhired':2026,'wins':3,'losses':5,'careerwins':40,'careerlosses':38,'careerwinper':.51}
+    return {
+     "SHOW TABLES LIKE 'coaching_changes'": {'t': 'coaching_changes'},
+     'FROM coaching_changes': changes,
+     'FROM coachingstaff WHERE school = %s AND year = %s':
+       lambda p: staff26 if p[1] == 2026 else {'headcoach':'Dave Aranda','oc':'Jake Spavital','dc':'Joe Klanderman'},
+    }
+B._CC_TABLE_EXISTS = None
+ROWS = _cc_rows([{'role':'HC','outgoing':'Dave Aranda','incoming':'Joe Klanderman','effective_date':_dt.date(2026,10,25),
+                  'change_type':'fired','is_interim':1,'incoming_prev_role':'Defensive coordinator'}])
+_t = {e['role']: e for e in B.build_coaching(None, 'Baylor', 2026)['staff_tenure']}
+check("interim DC-promoted HC is NOT a first-year outsider", _t['head coach']['first_season_with_team'], False)
+check("interim flag set", _t['head coach'].get('interim'), True)
+check("replaced coach named", _t['head coach'].get('replaced_mid_season'), 'Dave Aranda')
+check("since date", _t['head coach'].get('in_charge_since'), '2026-10-25')
+check("unchanged OC untouched", 'changed_mid_season' in _t['offensive coordinator'], False)
+_h = B.build_header(None, 'Baylor', 2026)
+check("header coach_years says interim", _h.get('coach_years'), 'interim head coach since Oct 25, replaced Dave Aranda; no games coached yet')
+check("predecessor's career record dropped", 'coach_record' in _h, False)
+
+# promoted from an UNTRACKED job (position coach) with no prior role typed -> unknown, not 'first season'
+B._CC_TABLE_EXISTS = None
+ROWS = _cc_rows([{'role':'HC','outgoing':'Dave Aranda','incoming':'Pat Position','effective_date':'2026-10-19',
+                  'change_type':'fired','is_interim':1,'incoming_prev_role':None}])
+ROWS['FROM coachingstaff WHERE school = %s AND year = %s'] = lambda p: (
+    {'headcoach':'Pat Position','oc':'Jake Spavital','dc':'Joe Klanderman'} if p[1] == 2026 else
+    {'headcoach':'Dave Aranda','oc':'Jake Spavital','dc':'Joe Klanderman'})
+_t = {e['role']: e for e in B.build_coaching(None, 'Baylor', 2026)['staff_tenure']}
+check("untracked promotion -> tenure unknown (None)", _t['head coach']['first_season_with_team'], None)
+
+# TCU 2026: fired after the Nov 21 Utah loss, ONE game since (Texas Tech, Nov 26)
+B._CC_TABLE_EXISTS = None
+ROWS = _cc_rows([{'role':'HC','outgoing':'Sonny Dykes','incoming':'Andy Avalos','effective_date':_dt.date(2026,11,21),
+                  'change_type':'fired','is_interim':1,'incoming_prev_role':'Defensive coordinator'}])
+ROWS['FROM coachingstaff WHERE school = %s AND year = %s'] = lambda p: (
+    {'headcoach':'Andy Avalos','oc':'Kendal Briles','dc':'Andy Avalos','yearhired':2022,'careerwins':40,'careerlosses':20}
+    if p[1] == 2026 else {'headcoach':'Sonny Dykes','oc':'Kendal Briles','dc':'Andy Avalos'})
+ROWS['FROM games'] = [
+    {'start_date':'2026-11-14','home_team':'TCU','away_team':'Baylor','neutral_site':'0','home_points':24,'away_points':20},
+    {'start_date':'2026-11-21 19:30:00','home_team':'TCU','away_team':'Utah','neutral_site':'0','home_points':17,'away_points':31},
+    {'start_date':'2026-11-26','home_team':'Texas Tech','away_team':'TCU','neutral_site':'0','home_points':48,'away_points':27},
+    {'start_date':'2026-12-05','home_team':'TCU','away_team':'Future','neutral_site':'0','home_points':0,'away_points':0},
+]
+_t = {e['role']: e for e in B.build_coaching(None, 'TCU', 2026)['staff_tenure']}
+check("TCU: Avalos has coached ONE game", _t['head coach'].get('games_in_charge'), 1)
+check("TCU: the game ON the firing date is the predecessor's", _t['head coach'].get('took_over_after'), 'L 17-31 vs Utah')
+check("TCU: record in charge", _t['head coach'].get('record_in_charge'), '0-1')
+check("TCU: unplayed game not counted", _t['head coach'].get('games_in_charge_list'), ['L 27-48 at Texas Tech'])
+_h = B.build_header(None, 'TCU', 2026)
+check("TCU header shows the count", _h.get('coach_years'), 'interim head coach since Nov 21, replaced Sonny Dykes; 1 game as interim (0-1)')
+
+# no table at all -> behaviour identical to before
+B._CC_TABLE_EXISTS = None
+ROWS = _cc_rows([])
+del ROWS["SHOW TABLES LIKE 'coaching_changes'"]
+_t = {e['role']: e for e in B.build_coaching(None, 'Baylor', 2026)['staff_tenure']}
+check("no table: old-style swap still reads as first season", _t['head coach']['first_season_with_team'], True)
+B._CC_TABLE_EXISTS = None
+
 print("\n" + "=" * 50)
 print(f"{len(fails)} FAILURE(S): {fails}" if fails else "ALL CHECKS PASSED")
 sys.exit(1 if fails else 0)

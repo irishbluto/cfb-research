@@ -268,6 +268,84 @@ def inum(v):
 # Section builders — each returns a dict of fields to merge into context
 # ---------------------------------------------------------------------------
 
+_CC_TABLE_EXISTS = None
+
+
+def _coaching_changes(conn, team, season):
+    """Mid-season coaching changes for team/season, {role: [rows oldest first]}.
+
+    Recorded through puntandrally data/coachingchange.php (2026-10-25). When a
+    head coach is fired mid-season coachingstaff names the INTERIM, but its
+    yearhired/career numbers belong to the predecessor and the prior-season
+    row makes him look like a brand-new hire. This is the ground truth for
+    both. Returns {} if the table does not exist yet.
+    """
+    global _CC_TABLE_EXISTS
+    if _CC_TABLE_EXISTS is None:
+        _CC_TABLE_EXISTS = bool(query_one(conn, "SHOW TABLES LIKE 'coaching_changes'"))
+    if not _CC_TABLE_EXISTS:
+        return {}
+    out = {}
+    for r in query_all(conn, """
+        SELECT role, outgoing, incoming, effective_date, change_type,
+               is_interim, incoming_prev_role
+        FROM coaching_changes
+        WHERE school = %s AND season = %s
+        ORDER BY effective_date, id
+    """, (team, season)) or []:
+        out.setdefault(r['role'], []).append(r)
+    return out
+
+
+def _cc_interim(conn, team, season, role='HC'):
+    """The latest change for role if it left an interim in charge, else None."""
+    rows = _coaching_changes(conn, team, season).get(role) or []
+    if rows and int(rows[-1].get('is_interim') or 0) == 1:
+        return rows[-1]
+    return None
+
+
+def _cc_date(d):
+    try:
+        return d.strftime('%b %-d') if hasattr(d, 'strftime') else datetime.strptime(str(d)[:10], '%Y-%m-%d').strftime('%b %-d')
+    except Exception:
+        return str(d)
+
+
+def _cc_games_in_charge(conn, team, season, effective_date):
+    """Games coached since a mid-season change, COUNTED from the schedule.
+
+    TCU 2026-11-26: the writeup called Texas Tech Andy Avalos's "second game
+    since taking over" after the Nov 21 Utah firing -- it was his FIRST; TCU
+    played once after the change. The agent was left to count from a date and
+    miscounted, so per memory:llm-copy-no-cfb-knowledge the count is DERIVED
+    here and the writeup validator checks any ordinal against it.
+
+    A game counts when its date is strictly AFTER effective_date: a coach is
+    fired after a game, not before it, so the game ON the change date belongs
+    to the predecessor. games.start_date is Eastern wall-clock (kickoff_times
+    fix), so a Saturday-night game stays on Saturday.
+    Returns {} if the date is unusable."""
+    try:
+        eff = effective_date if hasattr(effective_date, 'year') and not hasattr(effective_date, 'hour') \
+            else datetime.strptime(str(effective_date)[:10], '%Y-%m-%d').date()
+    except (ValueError, TypeError):
+        return {}
+    games = build_completed_games(conn, team, season)
+    before = [g for g in games if g['date'] <= eff]
+    after  = [g for g in games if g['date'] > eff]
+    w = sum(1 for g in after if g['display'].startswith('W'))
+    l = sum(1 for g in after if g['display'].startswith('L'))
+    out = {
+        'games_in_charge': len(after),
+        'record_in_charge': f"{w}-{l}",
+        'games_in_charge_list': [g['display'] for g in after],
+    }
+    if before:
+        out['took_over_after'] = before[-1]['display']
+    return out
+
+
 def build_header(conn, team, season):
     """Head coach, years, record, vegas win total, projected record, SOS rank."""
     data = {}
@@ -289,6 +367,21 @@ def build_header(conn, team, season):
         cl = inum(row.get('careerlosses')) or 0
         if cw or cl:
             data['coach_record'] = f"{cw}-{cl}"
+        # Mid-season interim: the row's hire year and career record are the
+        # fired coach's, so replace them with what actually happened.
+        ic = _cc_interim(conn, team, season, 'HC')
+        if ic:
+            data['coach_years'] = f"interim head coach since {_cc_date(ic['effective_date'])}, replaced {ic['outgoing']}"
+            data.pop('coach_record', None)
+            data['head_coach_interim'] = True
+            data['head_coach_replaced'] = ic['outgoing']
+            data['head_coach_interim_since'] = str(ic['effective_date'])[:10]
+            gic = _cc_games_in_charge(conn, team, season, ic['effective_date'])
+            if gic:
+                n = gic['games_in_charge']
+                data['coach_years'] += (f"; {n} game{'s' if n != 1 else ''} as interim "
+                                        f"({gic['record_in_charge']})" if n else "; no games coached yet")
+                data['head_coach_games_in_charge'] = n
 
     # Vegas win total
     wt = query_one(conn, """
@@ -698,6 +791,10 @@ def build_coaching(conn, team, season):
         nb = re.sub(r'[^a-z]', '', str(b or '').lower())
         return bool(na) and na == nb
 
+    changes = _coaching_changes(conn, team, season)
+    prior_staff = {re.sub(r'[^a-z]', '', str(v or '').lower())
+                   for v in (prior or {}).values() if v}
+
     tenure = []
     for role, cur_key, prev_key in (
         ('head coach',            'head_coach',              'previous_head_coach'),
@@ -716,6 +813,26 @@ def build_coaching(conn, team, season):
             # No prior-season row at all — cannot assert either way, and an
             # unknown must never be reported as continuity.
             entry['first_season_with_team'] = None
+        # A MID-SEASON change (coaching_changes): the holder took over during
+        # this season. If he was already on the staff (recorded prior role, or
+        # he held another tracked job last season) he is NOT new to the
+        # program -- an interim promoted from DC must not be flagged as a
+        # first-year outsider.
+        code = {'head coach': 'HC', 'offensive coordinator': 'OC', 'defensive coordinator': 'DC'}[role]
+        chg = (changes.get(code) or [None])[-1]
+        if chg and _same_person(chg.get('incoming'), cur):
+            entry['changed_mid_season'] = True
+            entry['replaced_mid_season'] = chg.get('outgoing')
+            entry['in_charge_since'] = str(chg.get('effective_date'))[:10]
+            if int(chg.get('is_interim') or 0) == 1:
+                entry['interim'] = True
+            if chg.get('incoming_prev_role'):
+                entry['prior_role_on_staff'] = chg['incoming_prev_role']
+            if chg.get('incoming_prev_role') or re.sub(r'[^a-z]', '', cur.lower()) in prior_staff:
+                entry['first_season_with_team'] = False
+            elif entry.get('first_season_with_team') is True:
+                entry['first_season_with_team'] = None   # promoted from an untracked job: unknown
+            entry.update(_cc_games_in_charge(conn, team, season, chg.get('effective_date')))
         tenure.append(entry)
     if tenure:
         data['staff_tenure'] = tenure

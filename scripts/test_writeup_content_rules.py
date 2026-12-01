@@ -117,6 +117,30 @@ check("unknown tenure (null) is never asserted either way",
           {'staff_tenure': [{'role': 'defensive coordinator', 'name': 'Bob Smith',
                              'first_season_with_team': None}]}), [])
 
+print("\n=== RULE 4b — games counted since a mid-season change (TCU 2026-11-26) ===")
+CTX_TCU = {'staff_tenure': [
+    {'role': 'head coach', 'name': 'Andy Avalos', 'changed_mid_season': True, 'interim': True,
+     'in_charge_since': '2026-11-21', 'replaced_mid_season': 'Sonny Dykes',
+     'games_in_charge': 1, 'record_in_charge': '0-1',
+     'games_in_charge_list': ['L 27-48 at Texas Tech'], 'took_over_after': 'L 17-31 vs Utah'},
+]}
+tcu = ("Interim head coach Andy Avalos's second game since taking over after the previous "
+       "staff was let go following the Nov. 21 Utah loss turned into the same story.")
+probs = R._ww_games_in_charge_count(tcu, CTX_TCU, 'postgame')
+check("TCU 'second game' rejected", len(probs), 1)
+check("...gives the real count", '1 game since' in probs[0], True)
+check("'first game' is fine",
+      R._ww_games_in_charge_count(tcu.replace('second', 'first'), CTX_TCU, 'postgame'), [])
+check("preview may look ahead to game N+1",
+      R._ww_games_in_charge_count("Avalos coaches his second game Saturday.", CTX_TCU, 'preview'), [])
+check("postgame may NOT claim N+1",
+      len(R._ww_games_in_charge_count("Avalos lost his second game.", CTX_TCU, 'postgame')), 1)
+check("QB 'second career start' in another sentence is ignored",
+      R._ww_games_in_charge_count("Avalos was steady. Adam Schobel made his second career start.",
+                                  CTX_TCU, 'postgame'), [])
+check("no mid-season change -> no check",
+      R._ww_games_in_charge_count(tcu, CTX_USC, 'postgame'), [])
+
 print("\n=== end-to-end through validate_weekly_writeup ===")
 good = (" ".join(["Stanford won 37-27 behind four forced punts and a defense that held "
                   "Hawai'i under four yards a carry."] * 6) + "\n\n" +
