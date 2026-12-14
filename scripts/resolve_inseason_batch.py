@@ -126,6 +126,38 @@ CONF_ORDER = ['big10', 'sec', 'fbsind', 'acc', 'big12',
 # ---------------------------------------------------------------------------
 CFP_INTERVAL_DAYS = 3
 
+# Stale catch-up (2026-12-13): in postseason, any team whose latest writeup is
+# STALE_AFTER_DAYS or more days old is appended to today's batch (after every
+# scheduled run), so nobody sits on an old writeup waiting for its conference
+# day. The first postseason run day picks up the whole backlog; after that it
+# only fires for a team whose weekly run failed and fell off carry-forward.
+# 10, not 7: a 7 would re-flag every team refreshed on the same catch-up day
+# a week later, all at once, instead of on its conference day. With the
+# weekly skip below, steady-state ages never pass 7, so 10 only catches misses.
+STALE_AFTER_DAYS = 10
+# A weekly-rotation day is skipped when the team's writeup is younger than
+# this (e.g. it was just refreshed by the catch-up), so nobody runs twice in
+# the same week. Game-day / day-after / CFP cadence runs are never skipped.
+WEEKLY_SKIP_IF_YOUNGER = 4
+RESEARCH_DIR = Path('/cfb-research/research')
+
+def writeup_ages(today, research_dir=RESEARCH_DIR):
+    """slug -> age in days of {slug}_latest.json research_date (None = missing
+    or unreadable). Filesystem read — kept out of the pure batch builders and
+    passed in."""
+    import json
+    out = {}
+    for conf in CONF_ORDER:
+        for (_display, _param, slug) in CONFERENCE_TEAMS.get(conf, []):
+            try:
+                with open(research_dir / f"{slug}_latest.json") as f:
+                    rd = json.load(f).get('research_date', '')
+                age = (today - datetime.strptime(str(rd)[:10], '%Y-%m-%d').date()).days
+            except Exception:
+                age = None
+            out[slug] = age
+    return out
+
 # Offseason weekly rotation, keyed by date.weekday() (Mon=0). Identical to the
 # early_offseason table in cron_team_research.sh resolve_targets() (dow 1-5)
 # and classTeams.php _researchTargetsFor('early_offseason').
@@ -224,7 +256,7 @@ def postseason_game_runs(games, day):
         d += timedelta(days=1)
     return None
 
-def build_postseason_batch(rows, today, team_index):
+def build_postseason_batch(rows, today, team_index, ages=None):
     """Ordered [(slug, run_type)] for a postseason day, plus n_front = how many
     leading entries are game-day previews (all of which go to slot1)."""
     pg = postseason_games(rows, team_index)
@@ -251,6 +283,9 @@ def build_postseason_batch(rows, today, team_index):
         for (_display, _param, slug) in CONFERENCE_TEAMS.get(conf, []):
             if slug in taken or slug in alive_cfp or slug in weekly:
                 continue
+            age = (ages or {}).get(slug)
+            if age is not None and age < WEEKLY_SKIP_IF_YOUNGER:
+                continue
             weekly.append(slug)
 
     batch  = [(s, 'preview')  for s in sorted(previews, key=key)]
@@ -258,13 +293,16 @@ def build_postseason_batch(rows, today, team_index):
     batch += [(s, 'postgame') for s in sorted(postgames, key=key)]
     batch += [(s, 'manual')   for s in sorted(cadence, key=key)]
     batch += [(s, 'manual')   for s in sorted(weekly, key=key)]
+    taken |= set(weekly)
+    stale = {s for s, a in (ages or {}).items() if a is None or a >= STALE_AFTER_DAYS}
+    batch += [(s, 'manual')   for s in sorted(stale - taken, key=key)]
     return batch, n_front
 
-def build_day(rows, today, team_index):
+def build_day(rows, today, team_index, ages=None):
     """(batch, n_front) for any date — postseason rules inside the window,
     the in-season rules (no front block) otherwise."""
     if is_postseason(today):
-        return build_postseason_batch(rows, today, team_index)
+        return build_postseason_batch(rows, today, team_index, ages=ages)
     return build_batch(rows, today, team_index), 0
 
 def fold_school(name):
@@ -549,8 +587,14 @@ def main():
     finally:
         conn.close()
 
-    batch, front = build_day(rows, today, _team_index())
     post_mode = is_postseason(today)
+    ages = writeup_ages(today) if post_mode else None
+    if ages:
+        n_stale = sum(1 for a in ages.values() if a is None or a >= STALE_AFTER_DAYS)
+        if n_stale:
+            print(f"[resolver] stale catch-up: {n_stale} team(s) with a writeup "
+                  f">= {STALE_AFTER_DAYS} days old (or none)", file=sys.stderr)
+    batch, front = build_day(rows, today, _team_index(), ages=ages)
     n_post = sum(1 for _, rt in batch if rt == 'postgame')
     n_prev = sum(1 for _, rt in batch if rt == 'preview')
     print(f"[resolver] {today} ({today.strftime('%A')}): "
