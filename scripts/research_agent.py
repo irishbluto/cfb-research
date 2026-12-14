@@ -329,21 +329,22 @@ def build_prompt(slug, context, channels, no_youtube=False, run_type=None):
     # ---------------------------------------------------------------------------
     # Research mode — determined early so roster caps can reference it.
     # Calendar-day boundaries (matches scripts/cron_team_research.sh dispatcher):
-    #   early_offseason:  Jan 26 – Mar 31
+    #   early_offseason:  Jan 27 – Mar 31
     #   spring_offseason: Apr 1  – Jun 30
     #   preseason:        Jul 1  – Aug 28
     #   in_season:        Aug 29 – Dec 5
-    #   postseason:       Dec 6  – Jan 25  (includes CFP, bowl season, portal window)
+    #   postseason:       Dec 6  – Jan 26  (includes CFP, bowl season, portal window;
+    #                     ends the day AFTER the Jan 25 title game for its postgame run)
     # 2027 future build: replace these constants with first/last game lookups
     # against the games table so season windows track real schedule, not calendar.
     # ---------------------------------------------------------------------------
     _now   = datetime.now()
     _month = _now.month
     _day   = _now.day
-    if (_month == 12 and _day >= 6) or (_month == 1 and _day <= 25):
+    if (_month == 12 and _day >= 6) or (_month == 1 and _day <= 26):
         mode = "postseason"
         mode_focus = "college football playoffs, bowl games, injury updates, weekly game prep, portal window activity, recruiting, coaching changes"
-    elif (_month == 1 and _day >= 26) or _month in (2, 3):
+    elif (_month == 1 and _day >= 27) or _month in (2, 3):
         mode = "early_offseason"
         mode_focus = "portal activity, recruiting, coaching changes, spring practice previews"
     elif _month in (4, 5, 6):
@@ -872,6 +873,7 @@ def build_prompt(slug, context, channels, no_youtube=False, run_type=None):
   - Bye week (flagged in Upcoming Opponents): Paragraph 1 becomes a season-to-date stock-taking — record, trajectory, what the stats say this team actually is. Paragraph 2 previews the next game with the extra runway, plus the following-week peek; bye-week beat texture (rest, self-scouting, "getting healthy") belongs there.
   - No game played yet (opener week): Paragraph 1 = camp finale + season expectations (compress preseason threads); Paragraph 2 = opener preview.
   - FCS opponent (flagged in Upcoming Opponents): tune-up/payday framing; their 0-0 record and missing ranks are expected, not missing data.
+  - Season over (postseason, no upcoming game listed — the team did not make a bowl, or has already played its bowl or been eliminated from the Playoff): Paragraph 1 = season wrap (final record, what the year said about this team, how it ended). Paragraph 2 = the offseason outlook — transfer portal movement, coaching changes, recruiting class, who returns. Do not invent a next game.
 
   **Composition rules carried over:** the lifecycle weighting (DEVELOPING leads, CONTINUING one tight pass, SETTLED one clause), forbidden national-policy topics, player-name verification paths, and "titles are not sources" all apply to `weekly_writeup` exactly as they do to `agent_summary`. In-season, DEVELOPING is almost always the game just played; season-long threads (QB situation, coach seat, award campaigns) compress as the calendar advances.
 

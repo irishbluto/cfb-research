@@ -63,6 +63,32 @@ Usage:
 --all NEVER touches the ledger: it is a dry-run view and must stay safe to run
 against a live day.
 
+POSTSEASON (added 2026-12-13) — Dec 6 through Jan 26
+----------------------------------------------------
+The same resolver also drives postseason mode (cron_team_research.sh routes
+postseason to GAMEAWARE too; the old manual postseason_teams.json list is
+retired). Jonathan's rules, per team, by day:
+
+  CFP team, still alive : every CFP_INTERVAL_DAYS (3) days, AND the day of
+                          each CFP game (preview) AND the day after (postgame).
+                          A game run resets the 3-day clock.
+  Bowl team (not CFP)   : once a week via the offseason rotation below, AND
+                          the day of its bowl (preview) and the day after
+                          (postgame).
+  Everyone else         : "offseason mode" — once a week, on its conference's
+                          weekday in OFFSEASON_ROTATION (the same Mon-Fri table
+                          early_offseason uses from Jan 27, so the cadence
+                          carries straight through).
+  A CFP team that loses (or wins the title) gets its postgame run the next
+  day, then drops into the offseason rotation. A bowl team does the same
+  after its bowl.
+
+Game-day previews go to the FRONT of the batch and all of them land in slot1
+(6 AM) so a preview is never written after kickoff. Carried-forward previews
+from a prior day are dropped (the game is over; the postgame run covers it).
+includes/classTeams.php _nextResearchUpdateDate() mirrors this schedule for
+the "Next Update" line on teamprofile.php — keep the two in step.
+
 Timezone: relies on TZ=America/New_York exported by cron_team_research.sh
 (and the crontab header) so date arithmetic matches ET wall-clock.
 """
@@ -94,6 +120,152 @@ DEFAULT_MAX_TEAMS = 40
 # the P4 block (Notre Dame).
 CONF_ORDER = ['big10', 'sec', 'fbsind', 'acc', 'big12',
               'pac12', 'aac', 'mwc', 'sbc', 'mac', 'cusa']
+
+# ---------------------------------------------------------------------------
+# Postseason (Dec 6 – Jan 26) — see docstring. Mirrored in classTeams.php.
+# ---------------------------------------------------------------------------
+CFP_INTERVAL_DAYS = 3
+
+# Offseason weekly rotation, keyed by date.weekday() (Mon=0). Identical to the
+# early_offseason table in cron_team_research.sh resolve_targets() (dow 1-5)
+# and classTeams.php _researchTargetsFor('early_offseason').
+OFFSEASON_ROTATION = {
+    0: ['big10', 'sec', 'fbsind'],
+    1: ['acc', 'big12'],
+    2: ['pac12', 'aac'],
+    3: ['sbc', 'mwc'],
+    4: ['mac', 'cusa'],
+}
+
+def is_postseason(d):
+    """Postseason window. Ends Jan 26 (the day AFTER the Jan 25 title game) so
+    the title game gets its postgame run. Must match cron_team_research.sh
+    resolve_mode, research_agent.py, team_memory_writer.py and classTeams.php."""
+    return (d.month == 12 and d.day >= 6) or (d.month == 1 and d.day <= 26)
+
+def postseason_anchor(d):
+    """First day of the postseason window that contains d (Dec 6)."""
+    return date(d.year if d.month == 12 else d.year - 1, 12, 6)
+
+def postseason_games(rows, team_index):
+    """slug -> sorted list of this team's postseason games:
+    {'date', 'played', 'won', 'cfp', 'title'}. A row with a TBD opponent still
+    counts for the known team (the 1-4 seeds' quarterfinal rows look like that
+    until the first round is played)."""
+    def _resolve(p):
+        if not p:
+            return None
+        hit = team_index.get(p) or team_index.get(fold_school(p))
+        return hit[1] if hit else None
+
+    out = {}
+    for g in rows:
+        if str(g.get('season_type') or '') != 'postseason':
+            continue
+        d = _gdate(g)
+        if d is None:
+            continue
+        notes  = str(g.get('notes') or '').lower()
+        cfp    = 'playoff' in notes
+        title  = cfp and 'championship' in notes
+        played = _played(g)
+        hp, ap = _inum(g.get('home_points')), _inum(g.get('away_points'))
+        for side, mine, theirs in (('home_team', hp, ap), ('away_team', ap, hp)):
+            slug = _resolve(g.get(side))
+            if not slug:
+                continue
+            out.setdefault(slug, []).append({
+                'date': d, 'played': played,
+                'won': bool(played and mine is not None and theirs is not None and mine > theirs),
+                'cfp': cfp, 'title': title,
+            })
+    for slug in out:
+        out[slug].sort(key=lambda x: x['date'])
+    return out
+
+def postseason_active_end(games):
+    """(is_cfp, end) — end is the last day this team is on its game-driven
+    schedule (the day after its final game), or None while still alive."""
+    is_cfp = any(g['cfp'] for g in games)
+    if is_cfp:
+        for g in games:
+            if g['cfp'] and g['played'] and (not g['won'] or g['title']):
+                return True, g['date'] + timedelta(days=1)
+        return True, None
+    if not games:
+        return False, None
+    last = games[-1]
+    return False, last['date'] + timedelta(days=1)
+
+def postseason_game_runs(games, day):
+    """Run type for one team's game-driven schedule on `day`, or None.
+    preview = game day, postgame = day after, manual = 3-day CFP cadence.
+    Deterministic: walks from the window anchor so every slot (and the PHP
+    mirror) agrees, and a game run resets the cadence clock."""
+    is_cfp, end = postseason_active_end(games)
+    if end is not None and day > end:
+        return None
+    gdays = {g['date'] for g in games}
+    after = {g['date'] + timedelta(days=1) for g in games}
+    last, d = None, postseason_anchor(day)
+    while d <= day:
+        if d in after:
+            rt = 'postgame'
+        elif d in gdays:
+            rt = 'preview'
+        elif is_cfp and (last is None or (d - last).days >= CFP_INTERVAL_DAYS):
+            rt = 'manual'
+        else:
+            rt = None
+        if rt:
+            last = d
+        if d == day:
+            return rt
+        d += timedelta(days=1)
+    return None
+
+def build_postseason_batch(rows, today, team_index):
+    """Ordered [(slug, run_type)] for a postseason day, plus n_front = how many
+    leading entries are game-day previews (all of which go to slot1)."""
+    pg = postseason_games(rows, team_index)
+    order = {slug: o for o, slug in team_index.values()}
+
+    previews, postgames, cadence = [], [], []
+    alive_cfp = set()
+    for slug, games in pg.items():
+        is_cfp, end = postseason_active_end(games)
+        if is_cfp and (end is None or today <= end):
+            alive_cfp.add(slug)
+        rt = postseason_game_runs(games, today)
+        if rt == 'preview':
+            previews.append(slug)
+        elif rt == 'postgame':
+            postgames.append(slug)
+        elif rt == 'manual':
+            cadence.append(slug)
+
+    key = lambda s: (order.get(s, 9999), s)
+    taken = set(previews) | set(postgames) | set(cadence)
+    weekly = []
+    for conf in OFFSEASON_ROTATION.get(today.weekday(), []):
+        for (_display, _param, slug) in CONFERENCE_TEAMS.get(conf, []):
+            if slug in taken or slug in alive_cfp or slug in weekly:
+                continue
+            weekly.append(slug)
+
+    batch  = [(s, 'preview')  for s in sorted(previews, key=key)]
+    n_front = len(batch)
+    batch += [(s, 'postgame') for s in sorted(postgames, key=key)]
+    batch += [(s, 'manual')   for s in sorted(cadence, key=key)]
+    batch += [(s, 'manual')   for s in sorted(weekly, key=key)]
+    return batch, n_front
+
+def build_day(rows, today, team_index):
+    """(batch, n_front) for any date — postseason rules inside the window,
+    the in-season rules (no front block) otherwise."""
+    if is_postseason(today):
+        return build_postseason_batch(rows, today, team_index)
+    return build_batch(rows, today, team_index), 0
 
 def fold_school(name):
     """Accent- and apostrophe-insensitive key for a school name.
@@ -204,22 +376,24 @@ def build_batch(rows, today, team_index, preview_day=None):
               if slug not in seen]
     return batch
 
-def shard_bounds(n, slot, n_slots=N_SLOTS):
+def shard_bounds(n, slot, n_slots=N_SLOTS, front=0):
     """(start, size) of the contiguous chunk for a 1-based slot. The first
     (n % n_slots) chunks get the extra team, so small batches fill the early
-    (morning) slots first."""
-    base, rem = divmod(n, n_slots)
+    (morning) slots first. The first `front` entries (postseason game-day
+    previews) all go to slot1 on top of its share of the rest."""
+    front = max(0, min(front, n))
+    base, rem = divmod(n - front, n_slots)
     start = 0
     for s in range(1, n_slots + 1):
-        size = base + (1 if s <= rem else 0)
+        size = base + (1 if s <= rem else 0) + (front if s == 1 else 0)
         if s == slot:
             return start, size
         start += size
     return n, 0
 
-def shard(batch, slot, n_slots=N_SLOTS):
+def shard(batch, slot, n_slots=N_SLOTS, front=0):
     """Contiguous chunk for 1-based slot."""
-    start, size = shard_bounds(len(batch), slot, n_slots)
+    start, size = shard_bounds(len(batch), slot, n_slots, front)
     return batch[start:start + size]
 
 def unmatched_params(rows, today, team_index, preview_day=None):
@@ -273,7 +447,11 @@ def schedule_debt(rows, today, team_index, grace_days=1, ledger=None):
     out = []
     for back in range(grace_days, 0, -1):
         d = today - timedelta(days=back)
-        prior = build_batch(rows, d, team_index)
+        prior, _front = build_day(rows, d, team_index)
+        if is_postseason(today):
+            # A prior day's game-day preview is stale once that game is played;
+            # the postgame run covers it.
+            prior = [(s, rt) for s, rt in prior if rt != 'preview']
         if not prior:
             continue
         teams = ledger.load(d).get('teams', {})
@@ -297,7 +475,7 @@ def dedupe(pairs):
     return out
 
 def plan_shard(batch, slot, ledger_data, carried, max_teams=DEFAULT_MAX_TEAMS,
-               n_slots=N_SLOTS, now=None):
+               n_slots=N_SLOTS, now=None, front=0):
     """Assemble what this slot should actually run.
 
     batch       ordered [(slug, run_type)] for today (pure, from build_batch)
@@ -307,7 +485,7 @@ def plan_shard(batch, slot, ledger_data, carried, max_teams=DEFAULT_MAX_TEAMS,
     Returns (final, breakdown) where breakdown is a dict of the three source
     counts, for the stderr diagnostic line.
     """
-    start, size = shard_bounds(len(batch), slot, n_slots)
+    start, size = shard_bounds(len(batch), slot, n_slots, front)
     earlier = batch[:start]
     mine    = batch[start:start + size]
 
@@ -362,7 +540,8 @@ def main():
     conn = get_conn()
     try:
         rows = query_all(conn, """
-            SELECT start_date, home_team, away_team, home_points, away_points
+            SELECT start_date, home_team, away_team, home_points, away_points,
+                   season_type, notes
             FROM games
             WHERE season = %s
               AND season_type IN ('regular', 'postseason')
@@ -370,17 +549,21 @@ def main():
     finally:
         conn.close()
 
-    batch = build_batch(rows, today, _team_index())
+    batch, front = build_day(rows, today, _team_index())
+    post_mode = is_postseason(today)
     n_post = sum(1 for _, rt in batch if rt == 'postgame')
-    print(f"[resolver] {today} ({today.strftime('%A')}): {len(batch)} team(s) — "
-          f"{n_post} postgame, {len(batch) - n_post} preview", file=sys.stderr)
+    n_prev = sum(1 for _, rt in batch if rt == 'preview')
+    print(f"[resolver] {today} ({today.strftime('%A')}): "
+          f"{'POSTSEASON ' if post_mode else ''}{len(batch)} team(s) — "
+          f"{n_post} postgame, {n_prev} preview, "
+          f"{len(batch) - n_post - n_prev} manual (CFP cadence / weekly)", file=sys.stderr)
 
     # Enrollment check. Recovery only helps teams that made it into the batch,
     # so an unresolved team string is a strictly worse failure than a crashed
     # run — nothing downstream will ever notice it. Expect FCS opponents here;
     # an FBS name in this list is a bug in CONFERENCE_TEAMS or a DB spelling
     # drift (see memory: staff-ratings-school-name-matching).
-    unresolved = unmatched_params(rows, today, _team_index())
+    unresolved = [] if post_mode else unmatched_params(rows, today, _team_index())
     if unresolved:
         print(f"[resolver] {len(unresolved)} unresolved team string(s) in today's "
               f"games (FCS opponents are expected here; an FBS name is a bug): "
@@ -391,7 +574,7 @@ def main():
         if dispatch_ledger is not None and not args.no_ledger:
             print(dispatch_ledger.report(today), file=sys.stderr)
         for s in range(1, N_SLOTS + 1):
-            for slug, rt in shard(batch, s):
+            for slug, rt in shard(batch, s, front=front):
                 print(f"slot{s}\t{slug}\t{rt}")
         return 0
 
@@ -410,7 +593,8 @@ def main():
             # what the SCHEDULE says should have run but cannot be proven done.
             # The second covers a day that produced no ledger entries at all.
             carried = dedupe(
-                dispatch_ledger.carry_forward(today)
+                [(sl, rt) for sl, rt in dispatch_ledger.carry_forward(today)
+                 if not (post_mode and rt == 'preview')]
                 + schedule_debt(rows, today, _team_index(),
                                 grace_days=dispatch_ledger.GRACE_DAYS)
             )
@@ -420,7 +604,7 @@ def main():
             ledger_data, carried, use_ledger = None, [], False
 
     final, bd = plan_shard(batch, args.slot, ledger_data, carried,
-                           max_teams=args.max_teams)
+                           max_teams=args.max_teams, front=front)
 
     print(f"[resolver] slot{args.slot}: {len(final)} team(s) — "
           f"{bd['mine']} own chunk, {bd['owed']} owed by earlier slots, "

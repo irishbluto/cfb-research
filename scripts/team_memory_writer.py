@@ -233,9 +233,9 @@ def date_to_mode(d):
     elif hasattr(d, "date") and not hasattr(d, "month"):
         d = d.date()
     m, day = d.month, d.day
-    if (m == 12 and day >= 6) or (m == 1 and day <= 25):
+    if (m == 12 and day >= 6) or (m == 1 and day <= 26):
         return "postseason"
-    elif (m == 1 and day >= 26) or m in (2, 3):
+    elif (m == 1 and day >= 27) or m in (2, 3):
         return "early_offseason"
     elif m in (4, 5, 6):
         return "spring_offseason"

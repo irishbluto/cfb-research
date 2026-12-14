@@ -31,7 +31,7 @@
 #
 # Modes (calendar boundaries — must stay in sync with research_agent.py,
 # national_landscape_agent.py, and classTeams.php _researchModeAt):
-#   early_offseason  : Jan 26 – Mar 31   FBS once/wk (conference units)
+#   early_offseason  : Jan 27 – Mar 31   FBS once/wk (conference units)
 #   spring_offseason : Apr 1  – Jun 30   P4 twice/wk, G6 once/wk (conf units)
 #   preseason        : Jul 1  – Aug 28   P4 twice/wk, G6 once/wk (conf units)
 #   in_season        : Aug 29 – Dec 5    GAME-AWARE dispatch (session 4,
@@ -53,7 +53,14 @@
 #                      longer costs a team its writeup silently.
 #                      SEQUENCING (spec §5): cron.php stats+builds groups
 #                      must complete before slot1 (6 AM) postgame mornings.
-#   postseason       : Dec 6  – Jan 25   manual CFP list (Mon+Thu, slot2 only)
+#   postseason       : Dec 6  – Jan 26   GAME-AWARE too (2026-12-13). Same
+#                      resolver, postseason rules: live CFP teams every 3
+#                      days + day of / day after each CFP game; bowl teams
+#                      weekly + day of / day after the bowl; everyone else
+#                      (and teams once eliminated) weekly on their
+#                      conference's early_offseason weekday. Ends Jan 26 =
+#                      day after the Jan 25 title game. postseason_teams.json
+#                      is retired.
 #
 # 2027 future build: replace date constants with first/last-game
 # lookups against the games table (see memory:
@@ -92,7 +99,6 @@ PYTHON="/usr/bin/python3"
 # The batch resolver imports build_team_context (pymysql) — needs the venv.
 VENV_PY="${BASE_DIR}/venv/bin/python3"
 [ -x "$VENV_PY" ] || VENV_PY="$PYTHON"
-POSTSEASON_CFG="${BASE_DIR}/config/postseason_teams.json"
 # Completion ledger (2026-08-30). Stdlib-only, so the system python is fine.
 LEDGER="${BASE_DIR}/scripts/dispatch_ledger.py"
 
@@ -128,9 +134,9 @@ resolve_mode() {
     local m d
     m=$(date '+%-m')
     d=$(date '+%-d')
-    if { [ "$m" = "12" ] && [ "$d" -ge 6 ]; } || { [ "$m" = "1" ] && [ "$d" -le 25 ]; }; then
+    if { [ "$m" = "12" ] && [ "$d" -ge 6 ]; } || { [ "$m" = "1" ] && [ "$d" -le 26 ]; }; then
         echo "postseason"
-    elif { [ "$m" = "1" ] && [ "$d" -ge 26 ]; } || [ "$m" = "2" ] || [ "$m" = "3" ]; then
+    elif { [ "$m" = "1" ] && [ "$d" -ge 27 ]; } || [ "$m" = "2" ] || [ "$m" = "3" ]; then
         echo "early_offseason"
     elif [ "$m" = "4" ] || [ "$m" = "5" ] || [ "$m" = "6" ]; then
         echo "spring_offseason"
@@ -180,10 +186,9 @@ resolve_targets() {
             echo "GAMEAWARE"
             ;;
         postseason)
-            case "$dow" in
-                1|4) echo "POSTSEASON" ;;
-                *)   echo "" ;;
-            esac
+            # 2026-12-13: game-aware like in_season — resolve_inseason_batch.py
+            # applies the postseason rules (see its docstring).
+            echo "GAMEAWARE"
             ;;
     esac
 }
@@ -267,8 +272,8 @@ fi
 
 # ---------------------------------------------------------------
 # Run pipeline for the picked conference. sec_fbsind expands to
-# sec then fbsind sequentially in the same slot. POSTSEASON reads
-# the manual CFP team list.
+# sec then fbsind sequentially in the same slot. GAMEAWARE (in_season +
+# postseason) runs the resolver's per-team shard.
 # ---------------------------------------------------------------
 TIMESTAMP=$(date '+%Y%m%d_%H%M%S')
 RUN_LOG="${LOG_DIR}/team_pipeline_${SLOT}_${TIMESTAMP}.log"
@@ -432,33 +437,6 @@ case "$PICK" in
         # Run sequentially in the same slot.
         run_conf sec
         run_conf fbsind
-        ;;
-    POSTSEASON)
-        if [ ! -f "$POSTSEASON_CFG" ]; then
-            log "  ERROR: postseason mode but $POSTSEASON_CFG not found"
-            FAIL=$((FAIL + 1))
-        else
-            mapfile -t CFP_TEAMS < <("$PYTHON" -c "
-import json, sys
-try:
-    data = json.load(open('$POSTSEASON_CFG'))
-    teams = data.get('teams', data) if isinstance(data, dict) else data
-    for t in teams:
-        if isinstance(t, str) and t.strip():
-            print(t.strip())
-except Exception as e:
-    sys.stderr.write(f'postseason config parse error: {e}\n')
-    sys.exit(2)
-")
-            if [ "${#CFP_TEAMS[@]}" -eq 0 ]; then
-                log "  WARN: postseason config has no teams — skipping"
-            else
-                log "  postseason team list: ${#CFP_TEAMS[@]} teams"
-                for team in "${CFP_TEAMS[@]}"; do
-                    run_team "$team"
-                done
-            fi
-        fi
         ;;
     *)
         run_conf "$PICK"
